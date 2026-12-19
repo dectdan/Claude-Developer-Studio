@@ -78,7 +78,7 @@ Remove-Item $cliStage -Recurse -Force
 
 # ---- Both MCP servers ----
 Write-Step 'MCP servers'
-foreach ($f in 'index.js', 'workbench.js', 'cds-paths.js', 'cds-context.js', 'cds-hook.js', 'cds-search.js', 'cds-phase.js', 'package.json', 'package-lock.json',
+foreach ($f in 'index.js', 'workbench.js', 'cds-paths.js', 'cds-context.js', 'cds-hook.js', 'cds-search.js', 'cds-phase.js', 'ai-models.js', 'package.json', 'package-lock.json',
               'templates\GROUND_TRUTH.md', 'templates\CONVENTIONS.md', 'templates\HOW_WE_WORK.md') {
     Deploy-File (Join-Path $Src "mcp-server\$f") "mcp-server\$f"
 }
@@ -86,6 +86,10 @@ foreach ($f in 'index.js', 'workbench.js', 'cds-paths.js', 'cds-context.js', 'cd
 # ---- The Claude Code setup script (claudedev claude-code runs it from the install folder) ----
 Write-Step 'Claude Code setup script'
 Deploy-File (Join-Path $Src 'Installer\cds-claude-code.js') 'cds-claude-code.js'
+
+# ---- The AI config merge script (the installer's upgrade step; P13) ----
+Write-Step 'AI config merge script'
+Deploy-File (Join-Path $Src 'Installer\cds-qwen-config.js') 'cds-qwen-config.js'
 
 # ---- Claude Desktop's config script (claudedev configure-claude and the uninstaller run it; P5) ----
 Write-Step 'Claude Desktop config script'

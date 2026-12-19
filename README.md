@@ -79,7 +79,7 @@ Nothing leaves your PC except calls you ask for: an AI provider when you ask Cla
 
 ## AI provider keys (optional)
 
-The workbench can send tasks to Together, Groq, DeepInfra, Fireworks or OpenRouter, with your own key. Enter keys in the tray app (**Configure AI Keys**); each key is checked with its provider as you enter it. Keys are stored only on your PC, in `%LOCALAPPDATA%\ClaudeDevStudio\mcp-server\qwen_config.json`. No keys ship with CDS, upgrades keep yours, and CDS never uploads them anywhere except to the provider they belong to.
+The workbench can send tasks to Together, Groq, DeepInfra, Fireworks or OpenRouter, with your own key. Enter keys in the tray app (**Configure AI Keys**); each key is checked with its provider as you enter it, and the window then loads that provider's own model list so you can choose a default model per provider (and, on the second tab, per mode). Claude names any model of those providers with the `model` argument of `ai_delegate` (`list_models` searches the lists). Keys are stored only on your PC, in `%LOCALAPPDATA%\ClaudeDevStudio\mcp-server\qwen_config.json`. No keys ship with CDS, upgrades keep yours, and CDS never uploads them anywhere except to the provider they belong to.
 
 ## Uninstall
 

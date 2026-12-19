@@ -79,6 +79,43 @@ try {
     cfg.providers[provider].api_key = key;
     fs.writeFileSync(file, JSON.stringify(cfg, null, 2), 'utf8');
     out.set = provider;
+  } else if (mode === 'newfields') {
+    // P13: a fresh install's config has the new fields (config_version 2, mode_models with the six modes).
+    const { bom, text } = readRaw(file);
+    const cfg = JSON.parse(text);
+    out.bom = bom;
+    if (cfg.config_version !== 2) out.problems.push(`config_version is ${cfg.config_version}, expected 2`);
+    const modes = ['code', 'prose', 'json', 'fast', 'cheap', 'broad'];
+    if (!cfg.mode_models || modes.some(m => !(m in cfg.mode_models))) out.problems.push(`mode_models is ${JSON.stringify(cfg.mode_models)}`);
+    if (!cfg.routing_defaults || modes.some(m => !(m in cfg.routing_defaults))) out.problems.push('routing_defaults lacks a mode');
+    for (const n of ['together', 'groq', 'deepinfra', 'fireworks', 'openrouter']) if (!cfg.providers || !cfg.providers[n] || !cfg.providers[n].model) out.problems.push(`provider ${n} has no model`);
+  } else if (mode === 'oldshape') {
+    // P13: make the file look like v1.7.3's (no config_version, no mode_models), with a model of the user's own
+    // and a changed route, to see the upgrade keep them.
+    const { text } = readRaw(file);
+    const cfg = JSON.parse(text);
+    delete cfg.config_version; delete cfg.mode_models;
+    cfg.providers.together.model = 'my/own-model';
+    cfg.routing_defaults.code = 'openrouter';
+    cfg.limits.daily_budget_usd = 3;
+    fs.writeFileSync(file, JSON.stringify(cfg, null, 2), 'utf8');
+    out.set = 'old shape';
+  } else if (mode === 'merged') {
+    // P13: after the upgrade: new fields added, the user's values (key, model, route, budget) kept.
+    const [provider, expected] = rest;
+    const { bom, text } = readRaw(file);
+    const cfg = JSON.parse(text);
+    out.bom = bom;
+    if (bom) out.problems.push('file starts with a BOM');
+    if (cfg.config_version !== 2) out.problems.push(`config_version is ${cfg.config_version}, expected 2`);
+    if (!cfg.mode_models || Object.keys(cfg.mode_models).length !== 6) out.problems.push(`mode_models is ${JSON.stringify(cfg.mode_models)}`);
+    if (cfg.providers.together.model !== 'my/own-model') out.problems.push(`together.model is ${cfg.providers.together.model}`);
+    if (cfg.routing_defaults.code !== 'openrouter') out.problems.push(`routing_defaults.code is ${cfg.routing_defaults.code}`);
+    if (cfg.limits.daily_budget_usd !== 3) out.problems.push(`daily_budget_usd is ${cfg.limits.daily_budget_usd}`);
+    if (cfg.providers[provider].api_key !== expected) out.problems.push(`${provider} api_key was not kept`);
+    const dir = require('path').dirname(file);
+    out.backups = fs.readdirSync(dir).filter(n => /^qwen_config\.json\.bak-cds-/.test(n));
+    if (!out.backups.length) out.problems.push('no qwen_config.json.bak-cds-* beside it');
   } else {
     throw new Error('unknown mode');
   }

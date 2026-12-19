@@ -322,7 +322,7 @@ function Check-Program([string]$Scenario) {
               'mcp-server\node_modules\@modelcontextprotocol\sdk\package.json', 'review-server\server.js',
               'review-server\node_modules\express\package.json', 'VSExtension\CdsVsBridge.vsix',
               'mcp-server\cds-paths.js', 'mcp-server\cds-context.js', 'mcp-server\cds-hook.js', 'mcp-server\cds-search.js',
-              'mcp-server\cds-phase.js', 'cds-config.js', 'cds-claude-code.js', 'cds-vsix.ps1', 'cds-path.ps1', 'Uninstall.exe')
+              'mcp-server\cds-phase.js', 'mcp-server\ai-models.js', 'cds-qwen-config.js', 'cds-config.js', 'cds-claude-code.js', 'cds-vsix.ps1', 'cds-path.ps1', 'Uninstall.exe')
     $missing = @($need | Where-Object { -not (Test-Path (Join-Path $Inst $_)) })
     Check $Scenario 'program files are in place' ($missing.Count -eq 0) $(if ($missing.Count) { "missing: $($missing -join ', ')" } else { "$($need.Count) files present under $Inst" })
     $v = Invoke-Tool (Join-Path $Inst 'CLI\claudedev.exe') 'version' 60
@@ -367,7 +367,7 @@ function Check-Workbench([string]$Scenario) {
     $t = Copy-McpTests
     $j = Node-Json "`"$t\mcp-probe.mjs`" tools `"$Inst\mcp-server\workbench.js`""
     # 13 tools until P7; the four claudedev_phase_* tools make 17.
-    Check $Scenario 'workbench server lists 17 tools (with the four phase tools)' ($j.ok -and $j.count -eq 17 -and @($j.names | Where-Object { $_ -like 'claudedev_phase_*' }).Count -eq 4) "count $($j.count): $($j.names -join ', ') $($j.error)"
+    Check $Scenario 'workbench server lists 18 tools (with the four phase tools)' ($j.ok -and $j.count -eq 18 -and @($j.names | Where-Object { $_ -like 'claudedev_phase_*' }).Count -eq 4) "count $($j.count): $($j.names -join ', ') $($j.error)"
 }
 
 function Check-ReviewPanel([string]$Scenario) {
@@ -535,6 +535,10 @@ try {
     Check $S 'config backup exists and equals the file before install' $bakSame "$($bak.Count) backup(s): $($bak.Name -join ', ')"
     $k = Node-Json "`"$Kit\check-config.js`" keys `"$Inst\mcp-server\qwen_config.json`""
     Check $S 'qwen_config.json exists with all keys empty' ([bool]$k.ok) "providers: $($k.providers -join ', '); empty: $($k.keysEmpty -join ', ') $($k.problems -join ' | ')"
+    $nf = Node-Json "`"$Kit\check-config.js`" newfields `"$Inst\mcp-server\qwen_config.json`""
+    Check $S 'qwen_config.json (fresh) has the P13 fields: config_version 2, mode_models, a model per provider' ([bool]$nf.ok) "$($nf.problems -join ' | ')"
+    $wbText = Get-Content -Raw -LiteralPath (Join-Path $Inst 'mcp-server\workbench.js')
+    Check $S 'the installed workbench.js is the new one (ai_delegate, model argument, ai-models import)' (($wbText -match "name: 'ai_delegate'") -and ($wbText -match "from './ai-models.js'") -and ($wbText -match 'model:\s+\{ type')) 'workbench.js text'
     # Node.js's MSI (installed just before) adds its own npm folder to the user PATH.
     $npmDir = Join-Path $env:APPDATA 'npm'
     $pathBeforeCds = $seedPath + ';' + $npmDir
@@ -558,6 +562,8 @@ try {
     Log '=== B. Upgrade ==='
     $set = Node-Json "`"$Kit\check-config.js`" setkey `"$Inst\mcp-server\qwen_config.json`" groq sandbox-test-key"
     Check $S 'test key put into qwen_config.json (groq)' ([bool]$set.ok) "$($set.problems -join ' | ')"
+    $old = Node-Json "`"$Kit\check-config.js`" oldshape `"$Inst\mcp-server\qwen_config.json`""
+    Check $S 'qwen_config.json made to look like v1.7.3 (no config_version, no mode_models; own model, route and budget)' ([bool]$old.ok) "$($old.problems -join ' | ')"
     $memDir = Join-Path $docsA 'ClaudeDevStudio\Projects\SandboxProj'
     $memBefore = Get-TreeSnapshot $memDir
     $bStart = (Get-Date).AddSeconds(-2)
@@ -588,6 +594,9 @@ try {
     Check $S 'upgrade: the .NET 8 Desktop Runtime is found, not installed again' (($net -join ' ') -match 'found' -and -not (($net -join ' ') -match 'Installing bundled')) ($net -join ' / ')
     $k = Node-Json "`"$Kit\check-config.js`" keys `"$Inst\mcp-server\qwen_config.json`" groq sandbox-test-key"
     Check $S 'the API key is still there after the upgrade (others still empty)' ([bool]$k.ok) "empty: $($k.keysEmpty -join ', ') $($k.problems -join ' | ')"
+    $mg = Node-Json "`"$Kit\check-config.js`" merged `"$Inst\mcp-server\qwen_config.json`" groq sandbox-test-key"
+    $mgLine = @($bl | Where-Object { $_ -match 'qwen_config' }) -join ' / '
+    Check $S 'upgrade: qwen_config.json got the new fields and kept the key, the user''s model, route and budget (backup beside it; its line in install.log) (P13)' ([bool]$mg.ok -and $mgLine -match 'added \d+ new field') "$($mg.problems -join ' | ') // backups: $($mg.backups -join ', ') // $mgLine"
     Check-Config $S 'expect-cds' 'config: keep-me, preferences, someOtherSetting unchanged; each CDS entry once'
     $memAfter = Get-TreeSnapshot $memDir
     Check $S 'memory from A untouched' (($memBefore -eq $memAfter) -and $memBefore -ne '(missing)') "$(@($memBefore -split "`n").Count) items in $memDir, same before and after"

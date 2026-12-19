@@ -152,6 +152,7 @@ if (mode === 'continue') {
   say('Working on a long task.');
   tool('t1', 'Read', { file_path: 'README.md' });
   toolResult('t1', 'readme');
+  tool('t2', 'Bash', { command: 'cargo test --workspace   -- --nocapture', description: 'a long test' });   // no result: still running (P13)
   setInterval(() => say('Still working.'), 2000);
 } else if (mode === 'error') {
   process.stderr.write('fake claude: something went wrong\n');

@@ -1,4 +1,6 @@
 {
+  "config_version": 2,
+
   "providers": {
     "together": {
       "api_key":  "",
@@ -6,7 +8,7 @@
       "model":    "Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8",
       "cost_in":  2.00,
       "cost_out": 2.00,
-      "strength": "Coding — Qwen3-Coder-480B, best for C#/C++ generation"
+      "strength": "Coding — Qwen3-Coder-480B, strong at code generation"
     },
     "groq": {
       "api_key":  "",
@@ -49,6 +51,15 @@
     "fast":  "groq",
     "cheap": "deepinfra",
     "broad": "fireworks"
+  },
+
+  "mode_models": {
+    "code":  "",
+    "prose": "",
+    "json":  "",
+    "fast":  "",
+    "cheap": "",
+    "broad": ""
   },
 
   "limits": {

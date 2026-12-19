@@ -85,7 +85,7 @@ Step '[5/7] MCP servers, Review Panel, scripts'
 $mcpSrc  = Join-Path $Root 'mcp-server'
 $mcpDest = Join-Path $Build 'mcp-server'
 New-Item -ItemType Directory -Force -Path $mcpDest | Out-Null
-foreach ($f in 'index.js', 'workbench.js', 'cds-paths.js', 'cds-context.js', 'cds-hook.js', 'cds-search.js', 'cds-phase.js', 'package.json', 'package-lock.json', 'manifest.json', 'qwen_config.template.json') {
+foreach ($f in 'index.js', 'workbench.js', 'cds-paths.js', 'cds-context.js', 'cds-hook.js', 'cds-search.js', 'cds-phase.js', 'ai-models.js', 'package.json', 'package-lock.json', 'manifest.json', 'qwen_config.template.json') {
     Copy-Item (Join-Path $mcpSrc $f) $mcpDest
 }
 # The scaffold's templates (claudedev_scaffold); setup.nsi installs the staged folder recursively.
@@ -105,7 +105,7 @@ foreach ($f in 'server.js', 'package.json', 'package-lock.json') { Copy-Item (Jo
 Push-Location $rvDest
 try { Run 'review-server npm ci' 'npm.cmd' @('ci', '--omit=dev', '--no-audit', '--no-fund') } finally { Pop-Location }
 
-foreach ($f in 'cds-config.js', 'cds-claude-code.js', 'cds-vsix.ps1', 'cds-path.ps1') { Copy-Item (Join-Path $Installer $f) $Build }
+foreach ($f in 'cds-config.js', 'cds-claude-code.js', 'cds-qwen-config.js', 'cds-vsix.ps1', 'cds-path.ps1') { Copy-Item (Join-Path $Installer $f) $Build }
 Ok 'Staged'
 
 # ---- 6. Runtimes the installer bundles (so it installs with no network) ----

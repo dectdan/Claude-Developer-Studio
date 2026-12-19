@@ -32,7 +32,7 @@ SetCompressor /SOLID lzma
 ; Metadata
 ;---------------------------------------------------------------------------
 !define PRODUCT_NAME      "ClaudeDevStudio"
-!define PRODUCT_VERSION   "1.7.3"
+!define PRODUCT_VERSION   "1.7.4"
 !define PRODUCT_PUBLISHER "Daniel E Gain"
 !define PRODUCT_CONTACT   "support@gainpublications.com"
 !define PRODUCT_URL       "https://github.com/dectdan/Claude-Developer-Studio"
@@ -333,6 +333,7 @@ Section "Install" SecMain
   SetOutPath "${INSTALL_DIR}"
   File "build\cds-config.js"
   File "build\cds-claude-code.js"
+  File "build\cds-qwen-config.js"
   File "build\cds-vsix.ps1"
   File "build\cds-path.ps1"
   ; Scripts from v1.2.x that are no longer used
@@ -341,7 +342,16 @@ Section "Install" SecMain
 
   ;--- Step 5: The user's API keys file: created once, never overwritten ---
   ${If} ${FileExists} "${INSTALL_DIR}\mcp-server\qwen_config.json"
-    ${STEP} "qwen_config.json exists: kept as it is (your API keys)."
+    ${STEP} "qwen_config.json exists: kept as it is (your API keys, your models)."
+    ; An upgrade adds the settings a newer version has and the file lacks (never changes a value;
+    ; backs the file up first when it adds anything). Needs Node.js; without it the workbench's own defaults apply.
+    ${If} $NodeExe != ""
+      nsExec::ExecToLog '"$NodeExe" "${INSTALL_DIR}\cds-qwen-config.js" merge --config "${INSTALL_DIR}\mcp-server\qwen_config.json" --template "${INSTALL_DIR}\mcp-server\qwen_config.template.json" --log "${INSTALL_DIR}\install.log"'
+      Pop $0
+      ${STEP} "qwen_config.json: new settings added where missing (exit $0; its line is in install.log)."
+    ${Else}
+      ${STEP} "qwen_config.json: new settings not added (no Node.js); the workbench uses its defaults for them."
+    ${EndIf}
   ${Else}
     CopyFiles /SILENT "${INSTALL_DIR}\mcp-server\qwen_config.template.json" "${INSTALL_DIR}\mcp-server\qwen_config.json"
     ${STEP} "qwen_config.json created from the template (no keys)."
@@ -534,6 +544,7 @@ Section "Uninstall"
   RMDir /r "${INSTALL_DIR}\VSExtension"
   Delete   "${INSTALL_DIR}\cds-config.js"
   Delete   "${INSTALL_DIR}\cds-claude-code.js"
+  Delete   "${INSTALL_DIR}\cds-qwen-config.js"
   Delete   "${INSTALL_DIR}\claude-code-declined.txt"
   Delete   "${INSTALL_DIR}\hooks.log"
   Delete   "${INSTALL_DIR}\hook_cache.json"

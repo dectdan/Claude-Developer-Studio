@@ -75,6 +75,7 @@ export const PERMISSION_MODE = 'acceptEdits';
 export const LOCK_NAME = 'cds_phase.lock';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // Claude Code's levels, without ultracode (multi-agent workflows)
 const STATUS_MAX = 2500;
+const IDLE_MS = 5 * 60 * 1000;   // a live run with no tool running and nothing written for this long "looks idle"
 const PHASE_TOOLS = ['claudedev_phase_start', 'claudedev_phase_reply', 'claudedev_phase_stop'];
 
 // run-phase.ps1's list, with the memory server's tools by their current names (13, P6). No
@@ -603,8 +604,18 @@ function readShared(file, from = 0) {
 
 const DENIED = /requested permissions|haven'?t granted|permission to use|was denied|not allowed|permission denied/i;
 
-function parseLog(text) {
-  const s = { init: null, result: null, toolCalls: 0, texts: [], denied: new Map(), sessionId: null, events: 0 };
+// One line for a tool call: what it runs or touches (its command, file, pattern), first ~200 characters.
+function describeCall(name, input) {
+  const i = input && typeof input === 'object' ? input : {};
+  const pick = i.command ?? i.file_path ?? i.path ?? i.pattern ?? i.url ?? i.query ?? i.description ?? i.prompt ?? i.skill ?? '';
+  let what = typeof pick === 'string' ? pick : JSON.stringify(pick);
+  if (!what) { try { what = JSON.stringify(i); } catch { what = ''; } if (what === '{}') what = ''; }
+  return `${name}${what ? ` ${what.replace(/\s+/g, ' ').trim().slice(0, 200)}` : ''}`;
+}
+
+export function parseLog(text) {
+  const s = { init: null, result: null, toolCalls: 0, texts: [], denied: new Map(), sessionId: null, events: 0,
+    recent: [], pending: new Map(), lastTs: null, tail: new Set() };
   const names = new Map();
   const deny = (id, name) => { const k = id || `${name}:${s.denied.size}`; if (!s.denied.has(k)) s.denied.set(k, name || names.get(id) || 'a tool'); };
   for (const line of text.split('\n')) {
@@ -612,6 +623,8 @@ function parseLog(text) {
     let e; try { e = JSON.parse(line); } catch { continue; }
     s.events++;
     if (e.session_id) s.sessionId = e.session_id;
+    if (e.timestamp) { const t = Date.parse(e.timestamp); if (t) s.lastTs = t; }
+    s.tail = new Set();   // the tool calls of the latest event only (they started when it was written)
     if (e.type === 'system' && e.subtype === 'init') s.init = e;
     else if (e.type === 'system' && e.subtype === 'permission_denied') deny(e.tool_use_id, e.tool_name);
     else if (e.type === 'result') {
@@ -619,11 +632,17 @@ function parseLog(text) {
       for (const d of e.permission_denials || []) deny(d.tool_use_id, d.tool_name);
     } else if (e.type === 'assistant' && e.message && Array.isArray(e.message.content)) {
       for (const c of e.message.content) {
-        if (c.type === 'tool_use') { s.toolCalls++; names.set(c.id, c.name); }
+        if (c.type === 'tool_use') {
+          s.toolCalls++; names.set(c.id, c.name);
+          const call = { id: c.id, name: c.name, what: describeCall(c.name, c.input), ts: e.timestamp ? Date.parse(e.timestamp) || null : null, sub: !!(e.parent_tool_use_id || e.isSidechain) };
+          s.recent.push(call); if (s.recent.length > 8) s.recent.shift();
+          s.pending.set(c.id, call); s.tail.add(c.id);
+        }
         else if (c.type === 'text' && c.text && c.text.trim() && !e.parent_tool_use_id && !e.isSidechain) s.texts.push(c.text.trim());
       }
     } else if (e.type === 'user' && e.message && Array.isArray(e.message.content)) {
       for (const c of e.message.content) {
+        if (c.type === 'tool_result') s.pending.delete(c.tool_use_id);
         if (c.type !== 'tool_result' || !c.is_error) continue;
         const body = typeof c.content === 'string' ? c.content : JSON.stringify(c.content || '');
         if (DENIED.test(body)) deny(c.tool_use_id);
@@ -943,6 +962,29 @@ function newestPhase(docs) {
   return best && best.phase;
 }
 
+// The "what is it doing now" lines of Status for a live run. `file` is the log (or the manual
+// session's transcript): its last-write time stands in for the time of an event that has no
+// timestamp of its own (a tool call is written when the assistant message ends, just before it runs).
+export function activityLines(s, file, now) {
+  const out = [];
+  let written = null;
+  try { written = file ? fs.statSync(file).mtimeMs : null; } catch { /* none */ }
+  const pending = [...s.pending.values()].filter(c => !c.sub);
+  const cur = pending.length ? pending[pending.length - 1] : null;
+  if (cur) {
+    const since = cur.ts || (s.tail.has(cur.id) ? written : null);
+    out.push(`Running now: ${oneLine(cur.what, 200)}${since ? ` (for ${minutes(now - since)})` : ''}${pending.length > 1 ? `; ${pending.length - 1} more call${pending.length > 2 ? 's' : ''} open` : ''}.`);
+  }
+  if (written) {
+    const idle = now - written;
+    out.push(`Run log last written ${minutes(idle)} ago (${localTime(new Date(written).toISOString())}).`);
+    if (!cur && idle >= IDLE_MS) out.push(`Looks idle: nothing written for ${minutes(idle)} and no tool call is running.`);
+  }
+  const done = s.recent.filter(c => !c.sub && !s.pending.has(c.id)).slice(-4);
+  if (done.length) out.push(`Recent tool calls (newest last): ${done.map(c => oneLine(c.what, 70)).join(' | ')}`);
+  return out;
+}
+
 export async function phaseStatus(args = {}) {
   if (!args.project_path) return refuse('project_path is required.');
   const project = path.resolve(String(args.project_path));
@@ -1002,6 +1044,11 @@ export async function phaseStatus(args = {}) {
   for (const n of deniedNames) counts[n] = (counts[n] || 0) + 1;
   lines.push(`Tool calls: ${s.toolCalls} | permission denials: ${deniedNames.length}${deniedNames.length ? ` (${Object.entries(counts).map(([n, c]) => c > 1 ? `${n} ×${c}` : n).join(', ')})` : ''}`);
   if (r.kind === 'reply' && r.message) lines.push(`Reply sent: "${oneLine(r.message, 160)}"`);
+  // What it is doing now (from P13): the tool call that has no result yet, how long it has run, when
+  // the log was last written, and the newest tool calls; "looks idle" when nothing is running or written.
+  const live0 = st.state === 'running' || st.state === 'starting';
+  const activity = live0 ? activityLines(s, manual ? transcript : fl.log, Date.now()) : [];
+  lines.push(...activity);
   // The text that ends the run: the result's, else (a manual session, or a run that ended without a
   // result) Claude's last text.
   const live = st.state === 'running' || st.state === 'starting';
@@ -1046,7 +1093,7 @@ export async function phaseStatus(args = {}) {
   const join = (ls) => ls.join('\n');
   let body = lines;
   if (join(body).length > max) body = lines.map(l => l.startsWith('- ') ? oneLine(l, 160) : l);
-  if (join(body).length > max) body = lines.map(l => l.startsWith('- ') ? oneLine(l, 100) : (l.startsWith('"') ? oneLine(l, 300) : l));
+  if (join(body).length > max) body = lines.map(l => l.startsWith('- ') ? oneLine(l, 100) : (l.startsWith('"') ? oneLine(l, 300) : (l.startsWith('Recent tool calls') ? oneLine(l, 300) : l)));
   let textOut = join(body);
   if (textOut.length > Math.max(max, 1000)) textOut = `${textOut.slice(0, Math.max(max, 1000) - 1)}…`;
   if (qBlock) textOut = textOut.includes('\u0000QUESTION') ? textOut.replace('\u0000QUESTION', qBlock) : `${textOut}\n${qBlock}`;

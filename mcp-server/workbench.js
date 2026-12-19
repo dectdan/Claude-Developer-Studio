@@ -14,6 +14,7 @@ import https from 'https';
 import http from 'http';
 import { vsBridgeDir } from './cds-paths.js';
 import { phaseStart, phaseStatus, phaseReply, phaseStop } from './cds-phase.js';
+import { fetchModels, lookupPrice, priceText } from './ai-models.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -83,6 +84,20 @@ function bridgeGet(urlPath) {
     req.end();
   });
 }
+
+const DELEGATE_SCHEMA = {
+  type: 'object',
+  properties: {
+    prompt:     { type: 'string', description: 'The task. Be specific — no conversation context.' },
+    context:    { type: 'string', description: 'Code snippets or constraints (optional)' },
+    mode:       { type: 'string', enum: ['code', 'prose', 'json', 'fast', 'cheap', 'broad'] },
+    provider:   { type: 'string', enum: ['together', 'groq', 'deepinfra', 'fireworks', 'openrouter'] },
+    model:      { type: 'string', description: 'Exact model id at that provider (list_models). Omit for the default.' },
+    language:   { type: 'string', description: 'Code mode: programming language (optional)' },
+    max_tokens: { type: 'number', description: 'Max output tokens (default 4096, cap 16384)' },
+  },
+  required: ['prompt'],
+};
 
 class WorkbenchServer {
   constructor() {
@@ -167,19 +182,14 @@ class WorkbenchServer {
           },
         },
         {
+          name: 'ai_delegate',
+          description: 'Delegate work to an external AI model (5 providers; any model via `model`, ids from list_models). Modes: code, prose, json, fast, cheap, broad.',
+          inputSchema: DELEGATE_SCHEMA,
+        },
+        {
           name: 'qwen_generate',
-          description: 'Delegate work to an external AI model. Modes: code, prose, json, fast, cheap, broad. Providers: together, groq, deepinfra, fireworks, openrouter.',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              prompt:     { type: 'string', description: 'The task. Be specific — no conversation context.' },
-              context:    { type: 'string', description: 'Code snippets or constraints (optional)' },
-              mode:       { type: 'string', enum: ['code', 'prose', 'json', 'fast', 'cheap', 'broad'] },
-              provider:   { type: 'string', enum: ['together', 'groq', 'deepinfra', 'fireworks', 'openrouter'] },
-              max_tokens: { type: 'number', description: 'Max output tokens (default 4096, cap 16384)' },
-            },
-            required: ['prompt'],
-          },
+          description: 'Old name of ai_delegate (same arguments).',
+          inputSchema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'], additionalProperties: true },
         },
         {
           name: 'display_review',
@@ -232,6 +242,8 @@ class WorkbenchServer {
             type: 'object',
             properties: {
               provider: { type: 'string', enum: ['together', 'groq', 'deepinfra', 'fireworks', 'openrouter', 'all'], description: 'Provider to query, or "all" for all providers' },
+              search:   { type: 'string', description: 'Only ids containing this text, e.g. "qwen4"' },
+              limit:    { type: 'number', description: 'Per provider (default 30, max 1000)' },
             },
             required: ['provider'],
           },
@@ -295,6 +307,7 @@ class WorkbenchServer {
           case 'claudedev_vs_get_debugger': return this.handleVsHttp('GET', '/debugger');
           case 'claudedev_vs_evaluate':     return this.handleVsHttp('POST', '/command', { action: 'evaluate', expression: args.expression });
           case 'claudedev_vs_command':      return this.handleVsHttp('POST', '/command', args);
+          case 'ai_delegate':
           case 'qwen_generate':             return await this.handleQwenGenerate(args);
           case 'display_review':            return await this.handleDisplayReview(args);
           case 'display_image':             return await this.handleDisplayImage(args);
@@ -457,17 +470,20 @@ class WorkbenchServer {
     try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); }
     catch (e) { return { content: [{ type: 'text', text: `[AiDelegate] Cannot read qwen_config.json: ${e.message}` }] }; }
 
+    // A config from an older install may lack newer fields: every one has a default here.
+    const limits = cfg.limits || {};
+    const routing = cfg.routing_defaults || {};
     const mode = args.mode || 'code';
-    const maxTok = Math.min(args.max_tokens || cfg.limits.max_tokens_default, cfg.limits.max_tokens_hard_cap);
-    const providerKey = args.provider || cfg.routing_defaults[mode] || 'together';
-    const provider = cfg.providers[providerKey];
+    const maxTok = Math.min(args.max_tokens || limits.max_tokens_default || 4096, limits.max_tokens_hard_cap || 16384);
+    const providerKey = args.provider || routing[mode] || 'together';
+    const provider = (cfg.providers || {})[providerKey];
     if (!provider) return { content: [{ type: 'text', text: `[AiDelegate] Unknown provider: ${providerKey}` }] };
     if (!provider.api_key || provider.api_key.trim() === '') {
       return { content: [{ type: 'text', text: `[AiDelegate] No API key for '${providerKey}'. Use tray icon → Configure AI Keys.` }] };
     }
 
     const systemPrompts = {
-      code:  'You are an expert C# and C++ developer. Return clean, production-ready, compilable code only. No markdown fences. No explanations unless asked.',
+      code:  `You are an expert software developer${args.language ? ` in ${String(args.language).slice(0, 40)}` : ''}. Return clean, production-ready code that compiles or runs as given, in the language of the task. No markdown fences. No explanations unless asked.`,
       prose: 'You are a clear, precise technical writer.',
       json:  'Return ONLY valid JSON. No markdown, no commentary.',
       fast:  'Be concise and direct.',
@@ -476,8 +492,14 @@ class WorkbenchServer {
     };
 
     const userPrompt = args.context ? `## Context\n${args.context}\n\n## Task\n${args.prompt}` : args.prompt;
+    // Which model: the caller's; else the default set for this mode (config "mode_models", used when the
+    // provider is the one routed for that mode); else the provider's default model.
+    const modeModel = providerKey === routing[mode] && cfg.mode_models && typeof cfg.mode_models[mode] === 'string' ? cfg.mode_models[mode].trim() : '';
+    const modelId = (args.model && String(args.model).trim()) || modeModel || provider.model;
+    const chosenModel = modelId !== provider.model;
     const body = JSON.stringify({
-      model: provider.model, max_tokens: maxTok,
+      model: modelId, max_tokens: maxTok,
+      ...(providerKey === 'openrouter' ? { usage: { include: true } } : {}),
       messages: [
         { role: 'system', content: systemPrompts[mode] || systemPrompts.prose },
         { role: 'user', content: userPrompt },
@@ -494,23 +516,39 @@ class WorkbenchServer {
           'Content-Length': Buffer.byteLength(body),
           'HTTP-Referer': 'https://gainpublications.com', 'X-Title': 'ClaudeDevStudio',
         },
-        timeout: cfg.limits.timeout_ms || 120000,
+        timeout: limits.timeout_ms || 120000,
       };
       const req = https.request(options, (res) => {
         let data = '';
         res.on('data', chunk => { data += chunk; });
-        res.on('end', () => {
+        res.on('end', async () => {
           const elapsed = Date.now() - t0;
           try {
             const parsed = JSON.parse(data);
             const content = parsed?.choices?.[0]?.message?.content ?? '';
             const tokIn = parsed?.usage?.prompt_tokens ?? 0;
             const tokOut = parsed?.usage?.completion_tokens ?? 0;
-            const cost = (tokIn * provider.cost_in / 1_000_000) + (tokOut * provider.cost_out / 1_000_000);
+            if (parsed?.error) {
+              return resolve({ content: [{ type: 'text', text: `[AiDelegate] ${providerKey} / ${modelId}: ${parsed.error.message || JSON.stringify(parsed.error).slice(0, 400)}` }] });
+            }
+            // The provider's own figure when it gives one (OpenRouter does); otherwise the config's price,
+            // which is only right for the provider's default model.
+            const reported = typeof parsed?.usage?.cost === 'number' ? parsed.usage.cost : null;
+            let cost, costNote = '';
+            if (reported !== null) cost = reported;
+            else {
+              // The model's own price from the provider's list (Together, DeepInfra and OpenRouter publish it).
+              const listed = await lookupPrice(providerKey, provider.api_key, modelId).catch(() => null);
+              if (listed) { cost = (tokIn * listed.inPerM + tokOut * listed.outPerM) / 1_000_000; costNote = ' list price'; }
+              else {
+                cost = (tokIn * (provider.cost_in || 0) / 1_000_000) + (tokOut * (provider.cost_out || 0) / 1_000_000);
+                if (chosenModel) costNote = ' est. at default price';
+              }
+            }
             // Log usage
             try {
               const entry = JSON.stringify({
-                ts: new Date().toISOString(), provider: providerKey, model: provider.model,
+                ts: new Date().toISOString(), provider: providerKey, model: modelId,
                 mode, tokIn, tokOut, cost: cost.toFixed(6), elapsed_ms: elapsed,
               }) + '\n';
               if (cfg.log_path) {
@@ -528,10 +566,10 @@ class WorkbenchServer {
                   .map(l => { try { return JSON.parse(l); } catch { return null; } })
                   .filter(e => e && e.ts && e.ts.startsWith(today))
                   .reduce((sum, e) => sum + parseFloat(e.cost || 0), 0);
-                if (todayTotal > cfg.limits.daily_budget_usd) budgetWarning = `\n⚠️ DAILY BUDGET EXCEEDED: $${todayTotal.toFixed(4)} (limit $${cfg.limits.daily_budget_usd})`;
+                if (todayTotal > (limits.daily_budget_usd ?? 10)) budgetWarning = `\n⚠️ DAILY BUDGET EXCEEDED: $${todayTotal.toFixed(4)} (limit $${limits.daily_budget_usd ?? 10})`;
               }
             } catch { /* ignore */ }
-            const header = `[${providerKey.toUpperCase()} | ${provider.model.split('/').pop()} | ${elapsed}ms | in:${tokIn} out:${tokOut} | $${cost.toFixed(5)}]${budgetWarning}\n\n`;
+            const header = `[${providerKey.toUpperCase()} | ${String(parsed?.model || modelId).split('/').pop()} | ${elapsed}ms | in:${tokIn} out:${tokOut} | $${cost.toFixed(5)}${costNote}]${budgetWarning}\n\n`;
             resolve({ content: [{ type: 'text', text: header + content }] });
           } catch (e) {
             resolve({ content: [{ type: 'text', text: `[AiDelegate] Parse error: ${e.message}\nRaw: ${data.slice(0, 500)}` }] });
@@ -674,54 +712,16 @@ class WorkbenchServer {
     try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); }
     catch (e) { return { content: [{ type: 'text', text: `[Models] Cannot read config: ${e.message}` }] }; }
 
-    const providerEndpoints = {
-      together:   { url: 'https://api.together.xyz/v1/models', header: 'Bearer' },
-      groq:       { url: 'https://api.groq.com/openai/v1/models', header: 'Bearer' },
-      deepinfra:  { url: 'https://api.deepinfra.com/v1/openai/models', header: 'Bearer' },
-      fireworks:  { url: 'https://api.fireworks.ai/inference/v1/models', header: 'Bearer' },
-      openrouter: { url: 'https://openrouter.ai/api/v1/models', header: 'Bearer' },
-    };
-
-    const queryProvider = (name) => {
+    const queryProvider = async (name) => {
       const provider = cfg.providers[name];
-      const endpoint = providerEndpoints[name];
-      if (!provider || !endpoint) return Promise.resolve({ name, error: 'Unknown provider' });
-      if (!provider.api_key) return Promise.resolve({ name, error: 'No API key configured' });
-
-      return new Promise((resolve) => {
-        const urlObj = new URL(endpoint.url);
-        const options = {
-          hostname: urlObj.hostname, path: urlObj.pathname, method: 'GET',
-          headers: { 'Authorization': `Bearer ${provider.api_key}` },
-          timeout: 15000,
-        };
-        const req = https.request(options, (res) => {
-          let data = '';
-          res.on('data', c => data += c);
-          res.on('end', () => {
-            try {
-              const parsed = JSON.parse(data);
-              const models = parsed.data || parsed || [];
-              const list = (Array.isArray(models) ? models : []).map(m => ({
-                id: m.id || m.modelId || 'unknown',
-                context: m.context_length || m.context_window || null,
-                type: m.type || m.object || null,
-                pricing: m.pricing || null,
-              }));
-              resolve({ name, count: list.length, models: list });
-            } catch (e) {
-              resolve({ name, error: `Parse error: ${e.message}` });
-            }
-          });
-        });
-        req.on('error', e => resolve({ name, error: e.message }));
-        req.on('timeout', () => { req.destroy(); resolve({ name, error: 'Timed out' }); });
-        req.end();
-      });
+      if (!provider) return { name, error: 'Unknown provider' };
+      if (!provider.api_key) return { name, error: 'No API key configured' };
+      const r = await fetchModels(name, provider.api_key);
+      return r.error ? { name, error: r.error } : { name, count: r.models.length, models: r.models };
     };
 
     const targets = args.provider === 'all'
-      ? Object.keys(providerEndpoints)
+      ? ['together', 'groq', 'deepinfra', 'fireworks', 'openrouter']
       : [args.provider];
 
     const results = await Promise.all(targets.map(queryProvider));
@@ -730,21 +730,21 @@ class WorkbenchServer {
     for (const r of results) {
       out += `\n=== ${r.name.toUpperCase()} ===\n`;
       if (r.error) { out += `  Error: ${r.error}\n`; continue; }
-      out += `  ${r.count} models available\n`;
-      const chatModels = r.models
-        .filter(m => !m.type || m.type === 'model' || m.type === 'chat' || m.type === 'language')
-        .slice(0, 30);
+      const needle = args.search ? String(args.search).toLowerCase() : '';
+      const limit = Math.max(1, Math.min(Number(args.limit) || 30, 1000));
+      const matching = r.models
+        .filter(m => m.chat)
+        .filter(m => !needle || m.id.toLowerCase().includes(needle));
+      out += needle ? `  ${matching.length} of ${r.count} models match "${args.search}"\n` : `  ${r.count} models available${matching.length < r.count ? ` (${matching.length} for chat)` : ''}\n`;
+      const chatModels = matching.slice(0, limit);
       for (const m of chatModels) {
         let line = `  • ${m.id}`;
         if (m.context) line += ` (ctx:${m.context})`;
-        if (m.pricing) {
-          const pi = m.pricing.prompt || m.pricing.input;
-          const po = m.pricing.completion || m.pricing.output;
-          if (pi && po) line += ` [$${pi}/$${po} per tok]`;
-        }
+        const pt = priceText(m);
+        if (pt) line += ` [${pt}]`;
         out += line + '\n';
       }
-      if (r.models.length > 30) out += `  ... and ${r.models.length - 30} more\n`;
+      if (matching.length > chatModels.length) out += `  ... and ${matching.length - chatModels.length} more (use search or limit)\n`;
     }
     return { content: [{ type: 'text', text: out.trim() }] };
   }

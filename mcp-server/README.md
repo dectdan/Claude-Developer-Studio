@@ -12,6 +12,7 @@ This folder holds the two MCP servers that the installer adds to Claude Desktop 
 | `cds-paths.js` | Asks Windows where Documents is (it may be moved, e.g. by OneDrive): the memory is in `[Documents]\ClaudeDevStudio\Projects\<project folder name>\`. |
 | `cds-hook.js` | The Claude Code hook (optional; see the main README, "Claude Code"). |
 | `templates\` | What `claudedev_scaffold` creates in a project: `GROUND_TRUTH.md`, `CONVENTIONS.md`, `HOW_WE_WORK.md`. |
+| `ai-models.js` | The providers' model lists, normalized (prices in $ per million tokens), used by `list_models` and for pricing a call. |
 | `qwen_config.template.json` | The empty AI-provider keys file. Your keys go in `qwen_config.json` (created at install, never shipped, never overwritten). |
 
 ## `claudedevstudio` (memory)
@@ -39,7 +40,7 @@ Every write goes through `%LOCALAPPDATA%\ClaudeDevStudio\CLI\claudedev.exe`. If 
 
 ## `cds-workbench` (tools)
 
-`claudedev_vs_get_state`, `claudedev_vs_get_errors`, `claudedev_vs_get_output`, `claudedev_vs_get_events`, `claudedev_vs_get_debugger`, `claudedev_vs_evaluate`, `claudedev_vs_command` (Visual Studio, through the VS Bridge extension; `claudedev_vs_get_output` reads the Build pane by default, `pane: "debug"` a running program's `Debug.WriteLine`/trace output, any other pane by name, and `pane: "list"` names the panes); `display_review`, `display_image` (the Review Panel at `http://127.0.0.1:63000`); `qwen_generate`, `list_models`, `generate_image` (another AI provider, with your own key); `fetch_url`.
+`claudedev_vs_get_state`, `claudedev_vs_get_errors`, `claudedev_vs_get_output`, `claudedev_vs_get_events`, `claudedev_vs_get_debugger`, `claudedev_vs_evaluate`, `claudedev_vs_command` (Visual Studio, through the VS Bridge extension; `claudedev_vs_get_output` reads the Build pane by default, `pane: "debug"` a running program's `Debug.WriteLine`/trace output, any other pane by name, and `pane: "list"` names the panes); `display_review`, `display_image` (the Review Panel at `http://127.0.0.1:63000`); `ai_delegate` (old name `qwen_generate`; any model of five providers via `model`, with your own key), `list_models` (`search`, `limit`; prices in $ per million tokens), `generate_image`; `fetch_url`.
 
 `claudedev_phase_start`, `claudedev_phase_status`, `claudedev_phase_reply`, `claudedev_phase_stop` (from P7; the main README, "Running phases from chat"). How a run works:
 

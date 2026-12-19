@@ -531,29 +531,18 @@ namespace ClaudeDevStudio.TrayApp
             }
         }
 
-        // Verification endpoints for each AI provider (GET /models validates the key at zero cost)
-        private static readonly System.Collections.Generic.Dictionary<string, string> _verifyUrls = new()
-        {
-            ["together"]   = "https://api.together.xyz/v1/models",
-            ["groq"]       = "https://api.groq.com/openai/v1/models",
-            ["deepinfra"]  = "https://api.deepinfra.com/v1/openai/models",
-            ["fireworks"]  = "https://api.fireworks.ai/inference/v1/models",
-            ["openrouter"] = "https://openrouter.ai/api/v1/models",
-        };
+        // The AI models window (P13): keys, and each provider's default model picked from the provider's own
+        // live list (so it never goes stale), plus an optional model per mode (code, prose, ...).
+        private static readonly HttpClient _listClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 
-        private async Task<bool> VerifyApiKeyAsync(string providerId, string apiKey)
+        private static readonly System.Collections.Generic.Dictionary<string, string> _chatUrls = new()
         {
-            if (string.IsNullOrWhiteSpace(apiKey)) return false;
-            if (!_verifyUrls.TryGetValue(providerId, out var url)) return false;
-            try
-            {
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
-                var response = await _httpClient.SendAsync(request);
-                return response.IsSuccessStatusCode;
-            }
-            catch { return false; }
-        }
+            ["together"]   = "https://api.together.xyz/v1/chat/completions",
+            ["groq"]       = "https://api.groq.com/openai/v1/chat/completions",
+            ["deepinfra"]  = "https://api.deepinfra.com/v1/openai/chat/completions",
+            ["fireworks"]  = "https://api.fireworks.ai/inference/v1/chat/completions",
+            ["openrouter"] = "https://openrouter.ai/api/v1/chat/completions",
+        };
 
         private void OnConfigureAiKeys(object? sender, EventArgs e)
         {
@@ -561,45 +550,57 @@ namespace ClaudeDevStudio.TrayApp
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "ClaudeDevStudio", "mcp-server", "qwen_config.json");
 
-            // Read current keys
-            var keys = new System.Collections.Generic.Dictionary<string, string>
+            var providerIds = ModelCatalog.Providers;
+            var modes = ModelCatalog.Modes;
+            var keys = providerIds.ToDictionary(p => p, _ => "");
+            var defaultModels = providerIds.ToDictionary(p => p, _ => "");
+            var routing = new System.Collections.Generic.Dictionary<string, string>
             {
-                ["together"]   = "",
-                ["groq"]       = "",
-                ["deepinfra"]  = "",
-                ["fireworks"]  = "",
-                ["openrouter"] = "",
+                ["code"] = "together", ["prose"] = "deepinfra", ["json"] = "groq",
+                ["fast"] = "groq", ["cheap"] = "deepinfra", ["broad"] = "fireworks",
             };
+            var modeModels = modes.ToDictionary(m => m, _ => "");
             if (File.Exists(cfgPath))
             {
                 try
                 {
                     var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(cfgPath));
-                    if (doc.RootElement.TryGetProperty("providers", out var providers))
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("providers", out var providers))
                     {
-                        foreach (var key in keys.Keys.ToList())
+                        foreach (var key in providerIds)
                         {
-                            if (providers.TryGetProperty(key, out var prov) &&
-                                prov.TryGetProperty("api_key", out var apiKey))
-                                keys[key] = apiKey.GetString() ?? "";
+                            if (!providers.TryGetProperty(key, out var prov)) continue;
+                            if (prov.TryGetProperty("api_key", out var apiKey)) keys[key] = apiKey.GetString() ?? "";
+                            if (prov.TryGetProperty("model", out var mdl)) defaultModels[key] = mdl.GetString() ?? "";
                         }
                     }
+                    if (root.TryGetProperty("routing_defaults", out var rd))
+                        foreach (var m in modes)
+                            if (rd.TryGetProperty(m, out var rv) && rv.GetString() is string rs && providerIds.Contains(rs)) routing[m] = rs;
+                    if (root.TryGetProperty("mode_models", out var mm))
+                        foreach (var m in modes)
+                            if (mm.TryGetProperty(m, out var mv)) modeModels[m] = mv.GetString() ?? "";
                 }
                 catch { }
             }
 
-            // Build form
+            var lists = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<ModelInfo>>();
+
             var form = new Form
             {
-                Text = "Configure AI Provider Keys",
-                Width = 580, Height = 430,
+                Text = "Configure AI Models and Keys",
+                Width = 660, Height = 700,
                 StartPosition = FormStartPosition.CenterScreen,
                 FormBorderStyle = FormBorderStyle.FixedDialog,
                 MaximizeBox = false, MinimizeBox = false
             };
-
-            var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16) };
-            form.Controls.Add(panel);
+            var tabs = new TabControl { Left = 10, Top = 10, Width = 626, Height = 600 };
+            var tabKeys = new TabPage("Keys and default models") { Padding = new Padding(10) };
+            var tabModes = new TabPage("Model per mode") { Padding = new Padding(10) };
+            tabs.TabPages.Add(tabKeys);
+            tabs.TabPages.Add(tabModes);
+            form.Controls.Add(tabs);
 
             var providerList = new[]
             {
@@ -612,81 +613,143 @@ namespace ClaudeDevStudio.TrayApp
 
             var fields = new System.Collections.Generic.Dictionary<string, TextBox>();
             var statusLabels = new System.Collections.Generic.Dictionary<string, Label>();
-            int y = 10;
+            var modelCombos = new System.Collections.Generic.Dictionary<string, ComboBox>();
+            var modelInfo = new System.Collections.Generic.Dictionary<string, Label>();
+            var modeProviderCombos = new System.Collections.Generic.Dictionary<string, ComboBox>();
+            var modeModelCombos = new System.Collections.Generic.Dictionary<string, ComboBox>();
+            var modeInfo = new System.Collections.Generic.Dictionary<string, Label>();
+
+            static string[] ChatIds(System.Collections.Generic.List<ModelInfo> l)
+            {
+                var chat = l.Where(m => m.Chat).Select(m => m.Id).OrderBy(i => i, StringComparer.OrdinalIgnoreCase).ToArray();
+                return chat.Length > 0 ? chat : l.Select(m => m.Id).OrderBy(i => i, StringComparer.OrdinalIgnoreCase).ToArray();
+            }
+            void ShowInfo(Label lbl, string provider, string text)
+            {
+                var m = lists.TryGetValue(provider, out var l) ? l.FirstOrDefault(x => x.Id == text.Trim()) : null;
+                lbl.Text = text.Trim().Length == 0 ? "" : (m?.Describe() ?? (lists.ContainsKey(provider) ? "not in the provider's list" : ""));
+            }
+            void FillModeCombo(string mode)
+            {
+                var cb = modeModelCombos[mode];
+                var keep = cb.Text;
+                cb.Items.Clear();
+                if (lists.TryGetValue(modeProviderCombos[mode].Text, out var l)) cb.Items.AddRange(ChatIds(l));
+                cb.Text = keep;
+                ShowInfo(modeInfo[mode], modeProviderCombos[mode].Text, cb.Text);
+            }
+
+            // One provider's key is checked and its model list loaded (the same GET, at no cost).
+            async Task Refresh(string id)
+            {
+                var key = fields[id].Text.Trim();
+                if (string.IsNullOrEmpty(key))
+                {
+                    statusLabels[id].Text = ""; statusLabels[id].ForeColor = Color.Gray;
+                    lists.Remove(id); modelCombos[id].Items.Clear(); ShowInfo(modelInfo[id], id, modelCombos[id].Text);
+                    foreach (var m in modes) FillModeCombo(m);
+                    return;
+                }
+                statusLabels[id].Text = "verifying..."; statusLabels[id].ForeColor = Color.Orange;
+                var (ok, list) = await ModelCatalog.LoadAsync(_listClient, id, key);
+                if (form.IsDisposed) return;
+                statusLabels[id].Text = ok ? (list.Count > 0 ? $"✓ Valid, {list.Count} models" : "✓ Valid") : "✗ Invalid";
+                statusLabels[id].ForeColor = ok ? Color.Green : Color.Red;
+                if (!ok || list.Count == 0) return;
+                lists[id] = list;
+                var keep = modelCombos[id].Text;
+                modelCombos[id].Items.Clear();
+                modelCombos[id].Items.AddRange(ChatIds(list));
+                modelCombos[id].Text = keep;
+                ShowInfo(modelInfo[id], id, keep);
+                foreach (var m in modes) if (modeProviderCombos[m].Text == id) FillModeCombo(m);
+            }
+
+            int y = 6;
             foreach (var (id, label, url) in providerList)
             {
-                var lbl = new Label { Text = label, Left = 0, Top = y, Width = 460, Font = new Font("Segoe UI", 8.5f) };
-                var txt = new TextBox { Left = 0, Top = y + 18, Width = 460, Text = keys[id],
+                var lbl = new Label { Text = label, Left = 0, Top = y, Width = 560, Font = new Font("Segoe UI", 8.5f) };
+                var txt = new TextBox { Left = 0, Top = y + 18, Width = 410, Text = keys[id],
                     Font = new Font("Consolas", 8.5f), UseSystemPasswordChar = false };
                 var status = new Label
                 {
-                    Text = string.IsNullOrWhiteSpace(keys[id]) ? "" : "\u25CF",
-                    Left = 470, Top = y + 18, Width = 70, Height = 22,
+                    Text = string.IsNullOrWhiteSpace(keys[id]) ? "" : "●",
+                    Left = 420, Top = y + 18, Width = 170, Height = 22,
                     Font = new Font("Segoe UI", 9f, FontStyle.Bold),
                     ForeColor = Color.Gray,
                     TextAlign = ContentAlignment.MiddleLeft
                 };
-                panel.Controls.Add(lbl);
-                panel.Controls.Add(txt);
-                panel.Controls.Add(status);
-                fields[id] = txt;
-                statusLabels[id] = status;
-
-                // Auto-verify when field loses focus
-                var capturedId = id;
-                txt.Leave += async (s, ev) =>
+                var mlbl = new Label { Text = "Model", Left = 0, Top = y + 48, Width = 48, Font = new Font("Segoe UI", 8.5f) };
+                var combo = new ComboBox
                 {
-                    var key = ((TextBox)s!).Text.Trim();
-                    if (string.IsNullOrEmpty(key))
-                    {
-                        statusLabels[capturedId].Text = "";
-                        statusLabels[capturedId].ForeColor = Color.Gray;
-                        return;
-                    }
-                    statusLabels[capturedId].Text = "verifying...";
-                    statusLabels[capturedId].ForeColor = Color.Orange;
-                    bool valid = await VerifyApiKeyAsync(capturedId, key);
-                    statusLabels[capturedId].Text = valid ? "\u2713 Valid" : "\u2717 Invalid";
-                    statusLabels[capturedId].ForeColor = valid ? Color.Green : Color.Red;
+                    Left = 50, Top = y + 45, Width = 360, DropDownStyle = ComboBoxStyle.DropDown,
+                    AutoCompleteMode = AutoCompleteMode.SuggestAppend, AutoCompleteSource = AutoCompleteSource.ListItems,
+                    Font = new Font("Consolas", 8.5f), Text = defaultModels[id]
                 };
+                var info = new Label { Left = 420, Top = y + 47, Width = 170, Height = 30, ForeColor = Color.Gray, Font = new Font("Segoe UI", 8f) };
+                tabKeys.Controls.Add(lbl); tabKeys.Controls.Add(txt); tabKeys.Controls.Add(status);
+                tabKeys.Controls.Add(mlbl); tabKeys.Controls.Add(combo); tabKeys.Controls.Add(info);
+                fields[id] = txt; statusLabels[id] = status; modelCombos[id] = combo; modelInfo[id] = info;
 
-                // Verify existing keys on form load
-                if (!string.IsNullOrWhiteSpace(keys[id]))
+                var capturedId = id;
+                txt.Leave += async (s, ev) => await Refresh(capturedId);
+                combo.TextChanged += (s, ev) => ShowInfo(modelInfo[capturedId], capturedId, modelCombos[capturedId].Text);
+                y += 84;
+            }
+            tabKeys.Controls.Add(new Label
+            {
+                Text = "Keys are verified automatically, and each provider's models are loaded from its own list. The model is what the\r\n" +
+                       "workbench uses for that provider unless a call names another. Leave a key blank to skip a provider.",
+                Left = 0, Top = y, Width = 590, Height = 34, ForeColor = Color.Gray, Font = new Font("Segoe UI", 8f)
+            });
+
+            // Tab 2: a model per mode (optional)
+            tabModes.Controls.Add(new Label
+            {
+                Text = "Optional: a model for each mode. It is used when a call names this mode and no model, on the provider shown here.\r\n" +
+                       "Leave the model empty to use that provider's default model (first tab).",
+                Left = 0, Top = 4, Width = 590, Height = 34, ForeColor = Color.Gray, Font = new Font("Segoe UI", 8f)
+            });
+            int ym = 48;
+            foreach (var mode in modes)
+            {
+                tabModes.Controls.Add(new Label { Text = mode, Left = 0, Top = ym + 3, Width = 50, Font = new Font("Segoe UI", 9f, FontStyle.Bold) });
+                var pc = new ComboBox { Left = 52, Top = ym, Width = 100, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 8.5f) };
+                pc.Items.AddRange(providerIds);
+                pc.Text = routing[mode];
+                var mc = new ComboBox
                 {
-                    var capturedId2 = id;
-                    form.Shown += async (s, ev) =>
-                    {
-                        statusLabels[capturedId2].Text = "verifying...";
-                        statusLabels[capturedId2].ForeColor = Color.Orange;
-                        bool valid = await VerifyApiKeyAsync(capturedId2, keys[capturedId2]);
-                        statusLabels[capturedId2].Text = valid ? "\u2713 Valid" : "\u2717 Invalid";
-                        statusLabels[capturedId2].ForeColor = valid ? Color.Green : Color.Red;
-                    };
-                }
-
-                y += 56;
+                    Left = 160, Top = ym, Width = 430, DropDownStyle = ComboBoxStyle.DropDown,
+                    AutoCompleteMode = AutoCompleteMode.SuggestAppend, AutoCompleteSource = AutoCompleteSource.ListItems,
+                    Font = new Font("Consolas", 8.5f), Text = modeModels[mode]
+                };
+                var mi = new Label { Left = 160, Top = ym + 25, Width = 430, Height = 16, ForeColor = Color.Gray, Font = new Font("Segoe UI", 8f) };
+                tabModes.Controls.Add(pc); tabModes.Controls.Add(mc); tabModes.Controls.Add(mi);
+                modeProviderCombos[mode] = pc; modeModelCombos[mode] = mc; modeInfo[mode] = mi;
+                var capturedMode = mode;
+                pc.SelectedIndexChanged += (s, ev) => { modeModelCombos[capturedMode].Text = ""; FillModeCombo(capturedMode); };
+                mc.TextChanged += (s, ev) => ShowInfo(modeInfo[capturedMode], modeProviderCombos[capturedMode].Text, modeModelCombos[capturedMode].Text);
+                ym += 56;
             }
 
-            var note = new Label
-            {
-                Text = "Keys are verified automatically. Leave blank to skip a provider.",
-                Left = 0, Top = y + 4, Width = 530, ForeColor = Color.Gray,
-                Font = new Font("Segoe UI", 8f)
-            };
-            panel.Controls.Add(note);
-
-            var saveBtn = new Button { Text = "Save", Left = 370, Top = y + 26, Width = 80,
-                DialogResult = DialogResult.OK };
-            var cancelBtn = new Button { Text = "Cancel", Left = 460, Top = y + 26, Width = 80,
-                DialogResult = DialogResult.Cancel };
-            panel.Controls.Add(saveBtn);
-            panel.Controls.Add(cancelBtn);
+            var saveBtn = new Button { Text = "Save", Left = 466, Top = 622, Width = 80, DialogResult = DialogResult.OK };
+            var cancelBtn = new Button { Text = "Cancel", Left = 556, Top = 622, Width = 80, DialogResult = DialogResult.Cancel };
+            form.Controls.Add(saveBtn);
+            form.Controls.Add(cancelBtn);
             form.AcceptButton = saveBtn;
             form.CancelButton = cancelBtn;
 
+            // Verify existing keys and load their model lists when the window opens
+            form.Shown += async (s, ev) =>
+            {
+                foreach (var id in providerIds)
+                    if (!string.IsNullOrWhiteSpace(keys[id])) _ = Refresh(id);
+                await Task.CompletedTask;
+            };
+
             if (form.ShowDialog() != DialogResult.OK) return;
 
-            // Write updated config preserving everything except api_keys
+            // Write updated config preserving everything except what this window sets
             try
             {
                 var raw = File.Exists(cfgPath) ? File.ReadAllText(cfgPath) : "{}";
@@ -698,16 +761,40 @@ namespace ClaudeDevStudio.TrayApp
                 {
                     if (!provNode.ContainsKey(id))
                         provNode[id] = System.Text.Json.Nodes.JsonNode.Parse("{}");
-                    provNode[id]!.AsObject()["api_key"] = fields[id].Text.Trim();
+                    var p = provNode[id]!.AsObject();
+                    p["api_key"] = fields[id].Text.Trim();
+                    if (!p.ContainsKey("base_url")) p["base_url"] = _chatUrls[id];
+                    var model = modelCombos[id].Text.Trim();
+                    if (model.Length > 0)
+                    {
+                        var changed = (p["model"]?.GetValue<string>() ?? "") != model;
+                        p["model"] = model;
+                        // The config's price belongs to the default model: follow the choice when the provider's list has a price.
+                        var listed = lists.TryGetValue(id, out var l) ? l.FirstOrDefault(m => m.Id == model) : null;
+                        if (changed && listed?.InPerM is double pin && listed.OutPerM is double pout)
+                        { p["cost_in"] = Math.Round(pin, 4); p["cost_out"] = Math.Round(pout, 4); }
+                    }
                 }
+                if (!node.ContainsKey("routing_defaults"))
+                    node["routing_defaults"] = System.Text.Json.Nodes.JsonNode.Parse("{}");
+                var rdNode = node["routing_defaults"]!.AsObject();
+                if (!node.ContainsKey("mode_models"))
+                    node["mode_models"] = System.Text.Json.Nodes.JsonNode.Parse("{}");
+                var mmNode = node["mode_models"]!.AsObject();
+                foreach (var mode in modes)
+                {
+                    rdNode[mode] = modeProviderCombos[mode].Text;
+                    mmNode[mode] = modeModelCombos[mode].Text.Trim();
+                }
+                if ((node["config_version"]?.GetValue<int>() ?? 0) < 2) node["config_version"] = 2;
                 var json = node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(cfgPath, json, new System.Text.UTF8Encoding(false));
-                MessageBox.Show("API keys saved successfully.", "Saved",
+                MessageBox.Show("API keys and models saved. The workbench reads them on its next call.", "Saved",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Failed to save keys:\n{ex.Message}", "Error",
+                MessageBox.Show($"Failed to save:\n{ex.Message}", "Error",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }

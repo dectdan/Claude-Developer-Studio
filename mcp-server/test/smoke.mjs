@@ -767,7 +767,7 @@ try {
         !!vo && !!vo.inputSchema?.properties?.pane && /debug/.test(vo.description) && /list/.test(vo.description), JSON.stringify(vo));
       const wjson = JSON.stringify({ tools: wt });
       // (6,000 until P7; the four phase tools take it to about 6,200.)
-      check(`workbench tools/list stays small (${Buffer.byteLength(wjson, 'utf8')} bytes)`, Buffer.byteLength(wjson, 'utf8') < 7000);
+      check(`workbench tools/list stays small (${Buffer.byteLength(wjson, 'utf8')} bytes)`, Buffer.byteLength(wjson, 'utf8') < 7500);
 
       r = await wcall('claudedev_vs_get_output', {});
       check('vs_get_output with no pane is the Build pane as before (no saved build yet: says so)', !r.isError && /vs_build_output\.txt not found/.test(r.text), r.text);
@@ -983,7 +983,9 @@ try {
       // A run that goes on until stopped: the lock, refusals while it runs, stop
       r7 = await pcall('claudedev_phase_start', { project_path: proj, phase: 'L1' });
       s7 = await waitFor('L1', /Still working/);
-      check('status while running: RUNNING, its tool calls and latest text, OUTPUT not yet', /^L1 in .*: RUNNING/.test(s7.text) && /Tool calls: 1 \|/.test(s7.text) && /Still working/.test(s7.text) && /not written yet/.test(s7.text) && s7.text.length <= 2500, s7.text);
+      check('status while running: RUNNING, its tool calls and latest text, OUTPUT not yet', /^L1 in .*: RUNNING/.test(s7.text) && /Tool calls: 2 \|/.test(s7.text) && /Still working/.test(s7.text) && /not written yet/.test(s7.text) && s7.text.length <= 2500, s7.text);
+      check('status while running names the tool call in progress (its command), when the log was last written and the recent calls (P13)',
+        /Running now: Bash cargo test --workspace -- --nocapture/.test(s7.text) && /Run log last written .* ago \(/.test(s7.text) && /Recent tool calls \(newest last\): Read README\.md/.test(s7.text) && !/Looks idle/.test(s7.text), s7.text);
       const lock = fs.existsSync(lockFile) ? JSON.parse(fs.readFileSync(lockFile, 'utf8')) : {};
       check('the lock (docs\\cds_phase.lock) holds the phase, the runner\'s pid and its start time', lock.phase === 'L1' && Number.isInteger(lock.runner_pid) && !!lock.started, JSON.stringify(lock));
       r7 = await pcall('claudedev_phase_start', { project_path: proj, phase: 'N1' });
